@@ -26,7 +26,6 @@ const { createLimiter } = require("../utils/rateLimit");
 const state = require("./autopilotState");
 const roomService = require("./roomService");
 const { cacheLotState } = require("../handlers/screenHandler");
-const { setSaleEndTimer } = require("./saleEndService");
 
 const INSTANCE = process.env.INSTANCE_ID || `pid${process.pid}`;
 
@@ -292,7 +291,6 @@ async function activate(io, room) {
 async function deactivate(io, room) {
     const removed = await redis.srem(ACTIVE_SET, room);
     state.activeRooms.delete(room);
-    state.leaderRooms.delete(room);
     await redis.del(lockKey(room));
     if (removed) {
         log(`[AUTOPILOT] DÉSACTIVÉ room="${room}"`);
@@ -491,14 +489,6 @@ async function runRoom(io, room, now) {
 
     if (now - (lastResync.get(room) || 0) >= RESYNC_MS) {
         lastResync.set(room, now);
-
-        // Timer de fin de vente : suit le lot le plus long (prolongations incluses)
-        const maxRemaining = entries.reduce(
-            (m, [, l]) => Math.max(m, remaining(l, now)),
-            0,
-        );
-        if (maxRemaining > 0) setSaleEndTimer(io, room, maxRemaining);
-
         io.to(room).emit(
             "sendMsg",
             payload(room, "listLot", { list: buildList(entries, now) }),
@@ -536,7 +526,6 @@ async function tick(io) {
         }
 
         if (admin) {
-            state.leaderRooms.delete(room);
             // Admin présent : l'autopilot ne doit pas tourner
             if (active.includes(room)) {
                 await deactivate(io, room);
@@ -545,11 +534,7 @@ async function tick(io) {
             continue;
         }
 
-        if (!(await isLeader(room))) {
-            state.leaderRooms.delete(room);
-            continue;
-        }
-        state.leaderRooms.add(room);
+        if (!(await isLeader(room))) continue;
 
         if (await activate(io, room)) {
             await roomService.broadcastUserList(io, room);
@@ -592,18 +577,7 @@ function registerAutopilotHandler(io, socket) {
         if (!socket.rooms.has(data.room)) return;
 
         if (data.type === "listLot") {
-            const list = data.msg?.list;
-            captureList(data.room, list).catch(logErr("captureList"));
-
-            // Timer de fin de vente recalé sur la liste complète (peut diminuer,
-            // ex: "Terminer la vente" met tous les lots à 60 s)
-            if (Array.isArray(list)) {
-                const maxTime = list.reduce(
-                    (m, l) => Math.max(m, parseInt(l?.time, 10) || 0),
-                    0,
-                );
-                setSaleEndTimer(io, data.room, maxTime);
-            }
+            captureList(data.room, data.msg?.list).catch(logErr("captureList"));
         } else if (data.type === "numLot") {
             captureNumLot(data.room, data.msg).catch(logErr("captureNumLot"));
         }
