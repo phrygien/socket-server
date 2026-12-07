@@ -1,51 +1,99 @@
 // ─── Bidder Handler ───────────────────────────────────────────────────────────
 //
-// Adaptation clustering (Redis store) :
-//   store.get() retourne un objet désérialisé à chaque appel — le muter
-//   localement (meta.pseudo = ..., meta.room = ...) n'a aucun effet sur
-//   Redis. Chaque changement d'état est désormais persisté explicitement
-//   via store.set(socketId, meta) après modification.
+// Clustering (Redis store) : store.get() retourne un objet désérialisé,
+// chaque mutation doit être persistée via store.set().
 //
-//   updateSaleEndTimer n'utilise pas le store ici — laissé synchrone/tel
-//   quel, à vérifier si saleEndService.js consomme lui aussi le store et
-//   nécessiterait le même traitement.
+// Anti-doublon : 'username' vit dans roomHandler.js, 'follow' dans
+// followHandler.js, 'getMsgPrivate' uniquement ici (messageHandler.js est vide).
 //
-// FIX (audit complémentaire au bug "enchère validée puis refusée") :
-//   Deux autres events étaient écoutés en double sur le même socket,
-//   exactement le même pattern que le bug 'getMsgPrivate' déjà corrigé :
-//
-//   1. 'username' était aussi écouté dans roomHandler.js.
-//      Le client émet 'joinroom' puis 'username' juste après (voir
-//      entete_cheval.php / vente_list.php) → les deux handlers tournaient
-//      en parallèle, chacun avec son propre store.get()/store.set() lu à
-//      quelques ms d'écart → risque de race condition sur le Hash Redis
-//      partagé (l'un pouvant écraser une mutation de l'autre pas encore
-//      persistée). Supprimé ici : la logique canonique 'username' vit
-//      désormais uniquement dans roomHandler.js (qui trim + valide + met
-//      à jour le buffer d'historique + notifie l'admin courant).
-//
-//   2. 'follow' était aussi écouté dans followHandler.js, avec un code
-//      quasi identique → chaque heartbeat déclenchait DEUX 'sendMsg' vers
-//      la salle. Supprimé ici : la logique canonique 'follow' vit
-//      désormais uniquement dans followHandler.js.
+// PERF / PROTECTION (anti-lag) :
+//   1. Plus de fan-out : les messages destinés à l'admin (connected,
+//      reconnection, getEncheresList, getEncheres, doEncheres) sont envoyés
+//      UNIQUEMENT à la socket admin, plus à toute la salle (coût N² avant).
+//   2. Rate limit par socket (local, sans Redis) avant tout accès au store.
+//   3. Validation des enchères + appartenance à la salle (anti-forgery).
+//   4. getMsgPrivate : types sensibles (numLot, listLot, confirmEnchere...)
+//      réservés à l'admin ; un non-admin ne peut pas diffuser à la salle.
+// ─────────────────────────────────────────────────────────────────────────────
 
 const store = require("../store");
 const { log } = require("../utils/logger");
 const { getAdminOfRoom } = require("../services/roomService");
 const { updateSaleEndTimer } = require("../services/saleEndService");
 
+// ── Réglages ──────────────────────────────────────────────────────────────────
+const MIN_BID_INTERVAL_MS = 150; // max ~6 enchères/s par socket
+const MIN_LIST_INTERVAL_MS = 2000; // getEncheresList / getEncheres
+const MIN_JOIN_INTERVAL_MS = 2000; // connected / reconnection
+const MIN_PRIVATE_INTERVAL_MS = 50; // getMsgPrivate (admin répond vite)
+const MAX_BID_AMOUNT = 1e9;
+const MAX_ROOM_LEN = 100;
+
+// Types que seul l'admin a le droit d'envoyer via getMsgPrivate
+const ADMIN_ONLY_PRIVATE_TYPES = new Set([
+  "numLot",
+  "listLot",
+  "confirmEnchere",
+  "previousLot",
+  "closeEnchere",
+  "updateLot",
+]);
+
+/**
+ * Limiteur "intervalle minimum" : retourne true si l'événement est autorisé.
+ * Vit dans la closure de la socket → nettoyé automatiquement à la déconnexion.
+ */
+function makeLimiter(minIntervalMs) {
+  let last = 0;
+  return () => {
+    const now = Date.now();
+    if (now - last < minIntervalMs) return false;
+    last = now;
+    return true;
+  };
+}
+
+function isValidRoom(room) {
+  return (
+      typeof room === "string" && room.length > 0 && room.length <= MAX_ROOM_LEN
+  );
+}
+
+function isValidAmount(n) {
+  return typeof n === "number" && Number.isFinite(n) && n > 0 && n <= MAX_BID_AMOUNT;
+}
+
+/**
+ * Envoie un sendMsg à l'admin de la salle uniquement.
+ * io.to(socketId) passe par l'adapter Redis → fonctionne cross-instance.
+ * Retourne false s'il n'y a pas d'admin connecté.
+ */
+async function emitToAdmin(io, room, payload) {
+  const adminId = await getAdminOfRoom(room);
+  if (!adminId) return false;
+  io.to(adminId).emit("sendMsg", payload);
+  return true;
+}
+
 function registerBidderHandler(io, socket) {
+  const allowBid = makeLimiter(MIN_BID_INTERVAL_MS);
+  const allowList = makeLimiter(MIN_LIST_INTERVAL_MS);
+  const allowJoin = makeLimiter(MIN_JOIN_INTERVAL_MS);
+  const allowPrivate = makeLimiter(MIN_PRIVATE_INTERVAL_MS);
+
   /**
    * Connexion initiale du bidder.
    * socket.emit('connected', { name, email, room })
    */
   socket.on("connected", async (data) => {
+    if (!allowJoin()) return;
+
     const meta = await store.get(socket.id);
 
     if (meta && data) {
       meta.pseudo = data.name || meta.pseudo;
       meta.email = data.email || "";
-      if (data.room) {
+      if (isValidRoom(data.room)) {
         socket.join(data.room);
         meta.room = data.room;
       }
@@ -55,11 +103,10 @@ function registerBidderHandler(io, socket) {
     const room = meta?.room;
     if (!room) return;
 
-    log(
-        `  [connected]: ${socket.id} "${data?.name}" (${data?.email}) → ${room}`,
-    );
+    log(`  [connected]: ${socket.id} "${data?.name}" (${data?.email}) → ${room}`);
 
-    io.to(room).emit("sendMsg", {
+    // Admin uniquement (avant : toute la salle)
+    await emitToAdmin(io, room, {
       type: "connected",
       msg: data || {},
       name: meta?.pseudo || "unknown",
@@ -72,12 +119,14 @@ function registerBidderHandler(io, socket) {
    * socket.emit('reconnection', { name, email, room })
    */
   socket.on("reconnection", async (data) => {
+    if (!allowJoin()) return;
+
     const meta = await store.get(socket.id);
 
     if (meta && data) {
       meta.pseudo = data.name || meta.pseudo;
       meta.email = data.email || "";
-      if (data.room) {
+      if (isValidRoom(data.room)) {
         socket.join(data.room);
         meta.room = data.room;
       }
@@ -87,11 +136,9 @@ function registerBidderHandler(io, socket) {
     const room = meta?.room;
     if (!room) return;
 
-    log(
-        `  [reconnect]: ${socket.id} "${data?.name}" (${data?.email}) → ${room}`,
-    );
+    log(`  [reconnect]: ${socket.id} "${data?.name}" (${data?.email}) → ${room}`);
 
-    io.to(room).emit("sendMsg", {
+    await emitToAdmin(io, room, {
       type: "reconnection",
       msg: data || {},
       name: meta?.pseudo || "unknown",
@@ -100,18 +147,23 @@ function registerBidderHandler(io, socket) {
   });
 
   /**
-   * Demande de la liste des lots (bidder vient de charger la page).
-   * Émis par vente_list.php  : socket.emit('getEncheresList', { room })
-   * Émis par switcher_list.php côté bidder : type reçu 'getEncheres'
+   * Demande de la liste des lots.
+   * Émis par vente_list.php : socket.emit('getEncheresList', { room })
+   * L'admin répond en privé avec getMsgPrivate({ toid: from, type: 'listLot' }).
+   *
+   * NB : on accepte data.room en fallback (la socket peut ne pas avoir fini
+   * son joinroom asynchrone), c'est sans risque car le message ne va qu'à l'admin.
    */
   socket.on("getEncheresList", async (data) => {
+    if (!allowList()) return;
+
     const meta = await store.get(socket.id);
-    const room = meta?.room || data?.room;
+    const room = meta?.room || (isValidRoom(data?.room) ? data.room : null);
     if (!room) return;
 
     log(`  [getList]  : ${socket.id} → ${room}`);
 
-    io.to(room).emit("sendMsg", {
+    await emitToAdmin(io, room, {
       type: "getEncheresList",
       msg: data || {},
       name: meta?.pseudo || "unknown",
@@ -120,18 +172,18 @@ function registerBidderHandler(io, socket) {
   });
 
   /**
-   * Quand un bidder se connecte sur une vente de type "list",
-   * L'admin (switcher_list.php) reçoit ce sendMsg et répond
-   * en privé avec getMsgPrivate({ type: 'numLot', … }).
+   * Bidder qui se connecte sur une vente de type "list" (switcher_list.php).
    */
   socket.on("getEncheres", async (data) => {
+    if (!allowList()) return;
+
     const meta = await store.get(socket.id);
-    const room = meta?.room || data?.room;
+    const room = meta?.room || (isValidRoom(data?.room) ? data.room : null);
     if (!room) return;
 
     log(`  [getEnch]  : ${socket.id} → ${room}`);
 
-    io.to(room).emit("sendMsg", {
+    await emitToAdmin(io, room, {
       type: "getEncheres",
       msg: data || {},
       name: meta?.pseudo || "unknown",
@@ -141,63 +193,81 @@ function registerBidderHandler(io, socket) {
 
   /**
    * Enchère placée par un bidder.
-   * socket.emit('doEncheres', { lot, myEnchere, room })
+   * socket.emit('doEncheres', { lot, myEnchere, room, ts })
    */
   socket.on("doEncheres", async (data) => {
+    if (!allowBid()) {
+      log(`  [enchère]  : RATE LIMIT ${socket.id}`);
+      return;
+    }
+
+    // Validation du payload
+    const lot = Number(data?.lot);
+    const amount = Number(data?.myEnchere);
+    if (!Number.isFinite(lot) || lot <= 0 || !isValidAmount(amount)) {
+      log(`  [enchère]  : REFUSÉ payload invalide ${socket.id}`);
+      return;
+    }
+
     const meta = await store.get(socket.id);
     const room = meta?.room || data?.room;
-    if (!room) return;
+    if (!isValidRoom(room)) return;
 
-    log(
-        `  [enchère]  : ${socket.id} lot=${data?.lot} montant=${data?.myEnchere}`,
-    );
+    // Anti-forgery : la socket doit réellement être dans la salle
+    if (!socket.rooms.has(room)) {
+      log(`  [enchère]  : REFUSÉ ${socket.id} n'appartient pas à "${room}"`);
+      return;
+    }
 
-    io.to(room).emit("sendMsg", {
+    log(`  [enchère]  : ${socket.id} lot=${lot} montant=${amount}`);
+
+    // Admin uniquement (avant : toute la salle → ~460 copies par enchère)
+    await emitToAdmin(io, room, {
       type: "doEncheres",
-      msg: data || {},
+      msg: data,
       name: meta?.pseudo || "unknown",
       from: socket.id,
     });
   });
 
-  // ─────────────────────────────────────────────────────────────────────────
-  // INTERCEPTION sendMsg → mise à jour timer de fin de vente
-  // Capture tous les messages qui transitent via getMsgPrivate (pattern
-  // existant dans vente.php : socket.emit('getMsgPrivate', {toid, type, msg})
-  // ─────────────────────────────────────────────────────────────────────────
-
   /**
    * Message privé admin ↔ bidder.
-   * Utilisé par vente.php pour router les messages vers l'admin ou un bidder.
    * socket.emit('getMsgPrivate', { toid, type, msg, name })
-   *
-   * C'est ici que transitent les numLot et listLot envoyés par l'admin
-   * → on en profite pour mettre à jour le timer de fin de vente.
-   *
-   * NOTE : ceci est désormais le SEUL listener 'getMsgPrivate' enregistré
-   * (messageHandler.js a été vidé pour éviter le doublon — voir son en-tête).
+   * SEUL listener 'getMsgPrivate' (messageHandler.js est vide).
    */
   socket.on("getMsgPrivate", async (data) => {
-    if (!data) return;
+    if (!data || typeof data.type !== "string") return;
+    if (!allowPrivate()) return;
 
     const { toid, type, msg, name } = data;
     const meta = await store.get(socket.id);
     const room = meta?.room;
+    const isAdmin = meta?.isAdmin === true;
+
+    // Types sensibles : admin uniquement (anti faux prix / fausse confirmation /
+    // manipulation du timer de fin de vente)
+    if (ADMIN_ONLY_PRIVATE_TYPES.has(type) && !isAdmin) {
+      log(`  [getMsgPrv]: REFUSÉ type admin "${type}" émis par non-admin ${socket.id}`);
+      return;
+    }
+
+    // Un non-admin ne peut pas diffuser à toute la salle
+    if (!toid && !isAdmin) {
+      log(`  [getMsgPrv]: REFUSÉ broadcast par non-admin ${socket.id}`);
+      return;
+    }
+
+    if (toid !== undefined && typeof toid !== "string") return;
 
     log(`  [getMsgPrv]: from=${socket.id} to=${toid || "room"} type=${type}`);
 
-    // ── Mise à jour timer de fin de vente ──────────────────────────────────
+    // ── Mise à jour timer de fin de vente (admin uniquement ici) ───────────
 
-    // Cas 1 : un seul lot mis à jour (ex: l'admin ouvre/met à jour un lot)
     if (type === "numLot" && msg?.time > 0 && room) {
-      log(
-          `  [saleEnd]  : numLot lot=${msg.numLot} time=${msg.time}s room=${room}`,
-      );
+      log(`  [saleEnd]  : numLot lot=${msg.numLot} time=${msg.time}s room=${room}`);
       updateSaleEndTimer(io, room, msg.time);
     }
 
-    // Cas 2 : liste complète des lots envoyée à un bidder qui reconnecte
-    // msg.list est un tableau de lots, chacun avec un champ time
     if (type === "listLot" && Array.isArray(msg?.list) && room) {
       const maxTime = msg.list.reduce((max, lot) => {
         return lot?.time > max ? lot.time : max;
@@ -209,19 +279,7 @@ function registerBidderHandler(io, socket) {
       }
     }
 
-    // ── FIX : confirmEnchere — s'assurer que price est transmis au bidder ──
-    //
-    // L'admin envoie confirmEnchere via getMsgPrivate vers le socket du bidder.
-    // Si le payload msg contient myEnchere (le montant validé) mais pas price,
-    // on le mappe ici pour que le client puisse mettre à jour son affichage
-    // sans attendre le broadcast numLot suivant.
-    //
-    // Structure attendue côté admin :
-    //   getMsgPrivate({ toid: bidderSocketId, type: 'confirmEnchere',
-    //                   msg: { lot, state, price, manuel } })
-    //
-    // Si price est absent mais myEnchere est présent (ancien format admin),
-    // on le copie dans price pour assurer la compatibilité ascendante.
+    // ── confirmEnchere : compat ancien format (price absent, myEnchere présent)
     if (type === "confirmEnchere" && msg) {
       if (msg.price === undefined && msg.myEnchere !== undefined) {
         msg.price = msg.myEnchere;
@@ -230,30 +288,23 @@ function registerBidderHandler(io, socket) {
         );
       }
     }
-    // ──────────────────────────────────────────────────────────────────────
 
-    // ── Routage du message ─────────────────────────────────────────────────
+    // ── Routage ────────────────────────────────────────────────────────────
 
-    // Destinataire précis → message privé
+    const payload = {
+      type,
+      msg: msg || {},
+      name: name || meta?.pseudo || "unknown",
+      from: socket.id,
+    };
+
     if (toid) {
-      io.to(toid).emit("sendMsg", {
-        type,
-        msg: msg || {},
-        name: name || meta?.pseudo || "unknown",
-        from: socket.id,
-      });
+      io.to(toid).emit("sendMsg", payload);
       return;
     }
 
-    // Pas de destinataire → broadcast à toute la salle
-    if (room) {
-      io.to(room).emit("sendMsg", {
-        type,
-        msg: msg || {},
-        name: name || meta?.pseudo || "unknown",
-        from: socket.id,
-      });
-    }
+    // Broadcast salle : admin uniquement (vérifié plus haut)
+    if (room) io.to(room).emit("sendMsg", payload);
   });
 }
 

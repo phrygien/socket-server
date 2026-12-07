@@ -11,32 +11,30 @@
 //  3. Liste blanche des types autorisés (ALLOWED_TYPES)
 //  4. Types sensibles réservés à l'admin (ADMIN_ONLY_TYPES)
 //
-//  Correctif ajouté :
-//  5. Anti double-admin : quand un socket admin rejoint une room qui a
-//     déjà un admin actif (ancien socket pas encore timeout après une
-//     déconnexion/reconnexion), l'ancien socket est expulsé immédiatement
-//     au lieu d'attendre le pingTimeout (20s). Évite que deux sockets
-//     admin émettent/reçoivent en parallèle sur la même room.
+//  Anti double-admin (cross-instance) :
+//  5. Quand un admin rejoint une room qui a déjà un admin, l'ancien est
+//     expulsé immédiatement. io.in(id).fetchSockets() / disconnectSockets()
+//     passent par l'adapter Redis : ça marche même si l'ancien admin est
+//     sur une autre instance (app1..app4).
 //
-//  Correctif clustering (Redis store) :
-//  6. store.get() retourne un objet désérialisé à chaque appel — le muter
-//     localement (meta.room = ...) n'a aucun effet sur Redis. Chaque
-//     changement d'état est désormais persisté explicitement via
-//     store.set(socketId, meta) après modification.
+//  Clustering (Redis store) :
+//  6. Chaque changement d'état est persisté via store.set(socketId, meta).
 //
-//  Correctif doublon (audit du bug "enchère validée puis refusée") :
-//  7. 'username' était AUSSI écouté dans bidderHandler.js (retiré de ce
-//     fichier-là). C'est désormais le SEUL listener 'username' du socket.
-//     On reprend ici le comportement utile qu'avait bidderHandler.js
-//     (émettre 'userList' au socket après identification, pour que le
-//     bidder connaisse l'admin courant sans attendre un autre event) afin
-//     de ne perdre aucune fonctionnalité en supprimant le doublon.
+//  Doublon 'username' :
+//  7. C'est le SEUL listener 'username' du socket (retiré de bidderHandler.js).
+//
+//  PERF (admin de salle en O(1)) :
+//  8. L'admin de chaque salle est stocké dans room:admin:<room>
+//     (setAdminOfRoom / clearAdminOfRoom / getAdminOfRoom) au lieu de
+//     scanner tout le store à chaque appel.
 // ─────────────────────────────────────────────────────────────────────────────
 
 const store = require("../store");
 const { log } = require("../utils/logger");
 const {
   getAdminOfRoom,
+  setAdminOfRoom,
+  clearAdminOfRoom,
   broadcastUserList,
 } = require("../services/roomService");
 const fs = require("fs");
@@ -66,54 +64,31 @@ const ADMIN_ONLY_TYPES = new Set([
 ]);
 
 // ─────────────────────────────────────────────────────────────────────────────
-// HISTORIQUE — ÉCRITURE ASYNCHRONE BUFFERISÉE
-//
-// Problème précédent : fs.readFileSync + fs.writeFileSync dans chaque event
-// bloquaient la boucle événementielle Node.js → latence visible pendant la vente.
-//
-// Solution : buffer en mémoire (tableau) + flush async toutes les 5 secondes.
-// Zéro impact sur le hot path Socket.IO.
-//
-// NOTE clustering : ce buffer reste LOCAL à chaque instance. Chaque instance
-// écrit dans son propre historique.json — si tu veux un historique unifié
-// entre app1..app4, il faudra soit centraliser sur un volume partagé, soit
-// écrire dans Redis/une base au lieu du disque local. Pour l'instant chaque
-// instance produit son propre fichier, ce qui est correct si HISTORIQUE_PATH
-// pointe vers un volume monté séparément par instance, mais À VÉRIFIER si tu
-// veux un historique global consolidé.
+// HISTORIQUE — ÉCRITURE ASYNCHRONE BUFFERISÉE (NDJSON, flush toutes les 5 s)
+// Le buffer est LOCAL à chaque instance : chaque app écrit son propre fichier
+// (volumes ./data/historique-appN.json dans le docker-compose).
 // ─────────────────────────────────────────────────────────────────────────────
 
 let historiqueBuffer = [];
 let flushScheduled = false;
 
-/**
- * Ajoute une entrée dans le buffer — ne touche pas le disque.
- * @param {object} entry
- */
 function appendHistorique(entry) {
   historiqueBuffer.push(entry);
   scheduleFlush();
 }
 
-/**
- * Planifie un flush différé si pas déjà prévu.
- */
 function scheduleFlush() {
   if (flushScheduled) return;
   flushScheduled = true;
   setTimeout(flushHistorique, 5000);
 }
 
-/**
- * Écrit le buffer sur disque de façon asynchrone (fs.appendFile).
- * Utilise appendFile ligne par ligne (NDJSON) — pas de lecture/parse du fichier entier.
- */
 function flushHistorique() {
   flushScheduled = false;
 
   if (historiqueBuffer.length === 0) return;
 
-  const toWrite = historiqueBuffer.splice(0); // vide le buffer atomiquement
+  const toWrite = historiqueBuffer.splice(0);
   const lines = toWrite.map((e) => JSON.stringify(e)).join("\n") + "\n";
 
   fs.appendFile(HISTORIQUE_PATH, lines, "utf8", (err) => {
@@ -121,9 +96,6 @@ function flushHistorique() {
   });
 }
 
-/**
- * Flush final au shutdown propre — évite de perdre les dernières entrées.
- */
 function flushHistoriqueSync() {
   if (historiqueBuffer.length === 0) return;
   const toWrite = historiqueBuffer.splice(0);
@@ -135,15 +107,9 @@ function flushHistoriqueSync() {
   }
 }
 
-// Branché sur SIGTERM/SIGINT dans server.js — appeler flushHistoriqueSync() avant process.exit
 process.on("SIGTERM", flushHistoriqueSync);
 process.on("SIGINT", flushHistoriqueSync);
 
-/**
- * Met à jour le pseudo dans le buffer en mémoire (pas de I/O).
- * @param {string} socketId
- * @param {string} pseudo
- */
 function updateBufferPseudo(socketId, pseudo) {
   for (let i = historiqueBuffer.length - 1; i >= 0; i--) {
     if (
@@ -160,50 +126,44 @@ function updateBufferPseudo(socketId, pseudo) {
 
 function getClientIp(socket) {
   const forwarded = socket.handshake.headers["x-forwarded-for"];
-  if (forwarded) return forwarded.split(",")[0].trim();
+  if (forwarded) return String(forwarded).split(",")[0].trim();
   return socket.handshake.address || "inconnue";
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// ANTI DOUBLE-ADMIN
+// ANTI DOUBLE-ADMIN (cross-instance)
 //
-// Quand un socket admin rejoint une room, vérifie si un autre socket est
-// déjà enregistré comme admin de cette room. Si oui, on le considère comme
-// obsolète (ancienne connexion suite à reconnexion/changement réseau) et on
-// le déconnecte immédiatement, ce qui déclenche son propre 'disconnect'
-// (→ disconnectHandler fait le ménage : store.delete + broadcastUserList).
-//
-// Si le socket n'existe plus côté transport (fantôme déjà fermé mais pas
-// encore nettoyé du store), on supprime directement son entrée dans le store.
-//
-// NOTE clustering : io.sockets.sockets.get(existingAdminId) ne trouve QUE les
-// sockets connectées à CETTE instance. Si l'ancien admin est connecté sur une
-// autre instance (app2 alors qu'on traite l'event sur app1), oldSocket sera
-// undefined ici même s'il est bien vivant ailleurs — on tombera alors dans la
-// branche "fantôme" et on supprimera son entrée store à tort, sans fermer sa
-// vraie connexion. Pour un nettoyage cross-instance fiable, il faudrait
-// émettre un event Redis Pub/Sub ciblé (ex: via l'adapter Socket.IO) demandant
-// à l'instance propriétaire de déconnecter ce socket. À considérer si les
-// admins changent fréquemment d'instance (peu probable avec sticky sessions,
-// mais possible après un redéploiement/restart d'instance).
+// Si un autre socket est déjà admin de la room :
+//   - vivant (sur n'importe quelle instance) → disconnectSockets via l'adapter
+//     Redis, ce qui déclenche son disconnectHandler sur son instance ;
+//   - fantôme (plus de socket vivant) → nettoyage direct du store + de la clé
+//     room:admin (suppression conditionnelle, n'efface pas le nouvel admin).
 // ─────────────────────────────────────────────────────────────────────────────
 
 async function evictStaleAdmin(io, room, incomingSocketId) {
   const existingAdminId = await getAdminOfRoom(room);
   if (!existingAdminId || existingAdminId === incomingSocketId) return;
 
-  const oldSocket = io.sockets.sockets.get(existingAdminId);
+  let alive = [];
+  try {
+    alive = await io.in(existingAdminId).fetchSockets();
+  } catch (err) {
+    log(`  [ADMIN REPLACE] fetchSockets a échoué (${err.message}), repli local`);
+    const local = io.sockets.sockets.get(existingAdminId);
+    alive = local ? [local] : [];
+  }
 
-  if (oldSocket) {
+  if (alive.length > 0) {
     log(
         `  [ADMIN REPLACE] ancien admin=${existingAdminId} expulsé de room="${room}" (remplacé par ${incomingSocketId})`,
     );
-    oldSocket.disconnect(true); // ferme proprement → déclenche disconnectHandler
+    io.in(existingAdminId).disconnectSockets(true);
   } else {
     log(
-        `  [ADMIN REPLACE] ancien admin=${existingAdminId} déjà fantôme (ou sur une autre instance), nettoyage direct du store`,
+        `  [ADMIN REPLACE] ancien admin=${existingAdminId} fantôme, nettoyage direct du store`,
     );
     await store.delete(existingAdminId);
+    await clearAdminOfRoom(room, existingAdminId);
   }
 }
 
@@ -225,10 +185,13 @@ function registerRoomHandler(io, socket) {
     // Quitter l'ancienne salle
     if (meta?.room) {
       socket.leave(meta.room);
-      if (meta.isAdmin) await broadcastUserList(io, meta.room);
+      if (meta.isAdmin) {
+        await clearAdminOfRoom(meta.room, socket.id); // avant le broadcast
+        await broadcastUserList(io, meta.room);
+      }
     }
 
-    // ── Anti double-admin : expulser tout admin précédent sur cette room ──
+    // Anti double-admin : expulser tout admin précédent sur cette room
     if (meta?.isAdmin) {
       await evictStaleAdmin(io, room, socket.id);
     }
@@ -239,6 +202,7 @@ function registerRoomHandler(io, socket) {
     if (meta) {
       meta.room = room;
       await store.set(socket.id, meta);
+      if (meta.isAdmin) await setAdminOfRoom(room, socket.id);
     }
 
     log(
@@ -268,14 +232,8 @@ function registerRoomHandler(io, socket) {
   // ───────────────────────────────────────────────────────────────────────────
 
   /**
-   * Identification du bidder/admin par pseudo.
-   * socket.emit('username', pseudo)
-   *
-   * NOTE : c'est désormais le SEUL listener 'username' enregistré
-   * (bidderHandler.js a été vidé de son doublon — voir son en-tête).
-   * On reprend ici l'émission 'userList' qu'avait bidderHandler.js, pour
-   * que le bidder reçoive bien l'id de l'admin courant juste après s'être
-   * identifié (utile en cas de 'username' ré-émis sans 'joinroom').
+   * Identification par pseudo. SEUL listener 'username' du socket.
+   * Notifie le socket de l'admin courant de sa salle.
    */
   socket.on("username", async (pseudo) => {
     if (typeof pseudo !== "string" || !pseudo.trim()) return;
@@ -290,11 +248,8 @@ function registerRoomHandler(io, socket) {
 
     log(`  [username] socket=${socket.id} pseudo="${trimmed}"`);
 
-    // Mise à jour en mémoire uniquement — zéro I/O
     updateBufferPseudo(socket.id, trimmed);
 
-    // Notifie le socket de l'admin courant de sa salle (comportement repris
-    // de l'ancien listener dupliqué dans bidderHandler.js)
     const room = meta?.room;
     if (room) {
       const adminId = await getAdminOfRoom(room);
@@ -356,8 +311,7 @@ function registerRoomHandler(io, socket) {
         `  [room→${data.room}] type="${data.type}" from=${socket.id} (admin=${meta?.isAdmin})`,
     );
 
-    // Diffuse à toute la salle — hot path, aucun I/O
-    // (io.to().emit() passe par l'adapter Redis, propagation cross-instance OK)
+    // Diffuse à toute la salle (adapter Redis → cross-instance)
     io.to(data.room).emit("sendMsg", payload);
   });
 }
