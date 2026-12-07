@@ -1,16 +1,18 @@
 /**
  * Serveur Socket.IO — Auctav Live Sales
  * VERSION CLUSTERISÉE — Docker + Traefik + Redis adapter (multi-instances)
+ * Optimisée pour plusieurs milliers de clients par instance.
  *
  * Sécurité :
  *  1. allowRequest  : seules les origines de ALLOWED_ORIGINS peuvent ouvrir un socket
- *  2. rate limiting par IP (local à l'instance)
+ *  2. rate limiting par IP (local à l'instance, MAX_CONN_PER_IP)
  *  3. event "admin" protégé par ADMIN_KEY (voir handlers/adminHandler.js)
  *  4. routes de debug protégées par l'en-tête x-debug-key
  */
 
 const express = require("express");
 const http = require("http");
+const { monitorEventLoopDelay } = require("perf_hooks");
 const { Server } = require("socket.io");
 const { createAdapter } = require("@socket.io/redis-adapter");
 const Redis = require("ioredis");
@@ -19,8 +21,6 @@ const { PORT, ALLOWED_ORIGINS, ADMIN_KEY, DEBUG_KEY } = require("./config");
 const store = require("./store");
 const { log } = require("./utils/logger");
 const safeEqual = require("./utils/safeEqual");
-
-const { getRoomStats } = require("./services/roomService");
 
 const { registerAdminHandler } = require("./handlers/adminHandler");
 const { registerBidderHandler } = require("./handlers/bidderHandler");
@@ -39,18 +39,40 @@ const {
 } = require("./handlers/screenHandler");
 
 // ─────────────────────────────────────────────────────────────
+// CONFIG PERF
+// ─────────────────────────────────────────────────────────────
+
+const REDIS_URL = process.env.REDIS_URL || "redis://redis:6379";
+const MAX_CONN = parseInt(process.env.MAX_CONN_PER_IP, 10) || 30;
+const MAX_BUFFER = parseInt(process.env.MAX_HTTP_BUFFER, 10) || 1e6; // 1 Mo
+const DEBUG_LOGS = ["1", "true"].includes(
+    String(process.env.DEBUG_LOGS || "").toLowerCase(),
+);
+
+// Logs verbeux (connexion/déconnexion/transport) : coûteux avec des milliers
+// de clients → activés uniquement avec DEBUG_LOGS=1
+const dlog = DEBUG_LOGS ? log : () => {};
+
+let shuttingDown = false;
+
+// Mesure du lag de l'event loop (indicateur n°1 de saturation d'une instance)
+const loopDelay = monitorEventLoopDelay({ resolution: 20 });
+loopDelay.enable();
+
+// ─────────────────────────────────────────────────────────────
 // EXPRESS
 // ─────────────────────────────────────────────────────────────
 
 const app = express();
 const server = http.createServer(app);
 
-app.use(express.json());
+// Doit être > keepAlive de Traefik pour éviter les 502 sporadiques
+server.keepAliveTimeout = 65_000;
+server.headersTimeout = 66_000;
 
-/**
- * Routes de debug : désactivées (404) si DEBUG_KEY est vide ou si
- * l'en-tête x-debug-key ne correspond pas.
- */
+app.disable("x-powered-by");
+app.use(express.json({ limit: "100kb" }));
+
 function requireDebugKey(req, res, next) {
   const given = req.get("x-debug-key");
   if (!DEBUG_KEY || !given || !safeEqual(given, DEBUG_KEY)) {
@@ -63,10 +85,6 @@ function requireDebugKey(req, res, next) {
 // UTILITAIRES
 // ─────────────────────────────────────────────────────────────
 
-/**
- * IP du client : premier élément de x-forwarded-for (derrière Traefik),
- * sinon adresse de la connexion.
- */
 function getClientIp(headers, address) {
   const forwarded = headers["x-forwarded-for"];
   if (forwarded) return String(forwarded).split(",")[0].trim();
@@ -78,23 +96,11 @@ function isOriginAllowed(origin) {
 }
 
 // ─────────────────────────────────────────────────────────────
-// RATE LIMITING PAR IP
-//
-// NOTE clustering : connPerIP reste un Map LOCAL à chaque instance.
-// Un même client (même IP) peut donc ouvrir jusqu'à MAX_CONN connexions
-// PAR INSTANCE (donc potentiellement 4x MAX_CONN au total réparties sur
-// app1..app4), pas MAX_CONN au global. Avec le sticky session, un même
-// navigateur reste normalement collé à la même instance donc l'effet est
-// limité en pratique, mais ce n'est plus une vraie limite globale par IP.
-// Si tu veux une limite stricte globale, il faudrait migrer connPerIP vers
-// un compteur Redis partagé (INCR/DECR par IP), sur le même principe que
-// store.js.
+// RATE LIMITING PAR IP (local à l'instance)
 // ─────────────────────────────────────────────────────────────
 
 const connPerIP = new Map();
-const MAX_CONN = 5;
 
-// Nettoyage périodique — évite la fuite mémoire sur sockets zombies
 setInterval(() => {
   let cleaned = 0;
   for (const [ip, count] of connPerIP.entries()) {
@@ -103,28 +109,47 @@ setInterval(() => {
       cleaned++;
     }
   }
-  if (cleaned > 0) {
-    log(`[RATE LIMIT] Nettoyage : ${cleaned} entrées supprimées`);
-  }
+  if (cleaned > 0) dlog(`[RATE LIMIT] Nettoyage : ${cleaned} entrées supprimées`);
 }, 60_000);
 
 // ─────────────────────────────────────────────────────────────
-// HEALTH CHECK
+// HEALTH CHECK — léger (appelé toutes les 10s par Docker + Traefik)
+// Retourne 503 pendant l'arrêt pour que Traefik retire l'instance.
 // ─────────────────────────────────────────────────────────────
 
-app.get("/", async (_req, res) => {
+app.get("/", (_req, res) => {
+  if (shuttingDown) return res.status(503).json({ status: "shutting_down" });
+
   res.json({
     status: "ok",
     instance: process.env.INSTANCE_ID || "unknown",
     uptime: process.uptime(),
-    // rooms   : await getRoomStats(),
-    memory: process.memoryUsage(),
-    sockets: await store.size(),
-    connPerIP: connPerIP.size, // utile pour monitorer les IPs actives sur CETTE instance
+    sockets: io.engine.clientsCount,
+    connPerIP: connPerIP.size,
+    eventLoopP99ms: Math.round(loopDelay.percentile(99) / 1e6),
+    rssMB: Math.round(process.memoryUsage().rss / 1048576),
   });
 });
 
-// Followers debug (protégé)
+// Stats détaillées (protégé) — store.size() fait un aller-retour Redis
+app.get("/stats", requireDebugKey, async (_req, res) => {
+  const lag = {
+    meanMs: Math.round(loopDelay.mean / 1e6),
+    p99Ms: Math.round(loopDelay.percentile(99) / 1e6),
+    maxMs: Math.round(loopDelay.max / 1e6),
+  };
+  loopDelay.reset();
+
+  res.json({
+    instance: process.env.INSTANCE_ID || "unknown",
+    localSockets: io.engine.clientsCount,
+    storeSockets: await store.size(),
+    connPerIP: connPerIP.size,
+    eventLoop: lag,
+    memory: process.memoryUsage(),
+  });
+});
+
 app.get("/follow/:room", requireDebugKey, async (req, res) => {
   res.json({
     room: req.params.room,
@@ -132,7 +157,6 @@ app.get("/follow/:room", requireDebugKey, async (req, res) => {
   });
 });
 
-// Screens debug (protégé)
 app.get("/screen/:room", requireDebugKey, async (req, res) => {
   res.json({
     room: req.params.room,
@@ -145,33 +169,25 @@ app.get("/screen/:room", requireDebugKey, async (req, res) => {
 // ─────────────────────────────────────────────────────────────
 
 const io = new Server(server, {
-  // MOBILE / RÉSEAUX LENTS
-  pingInterval: 10000,
-  pingTimeout: 20000,
+  // Ping moins fréquent = moins de charge CPU/réseau avec des milliers de sockets
+  pingInterval: 20000,
+  pingTimeout: 25000,
 
-  // Timeout handshake — coupe les connexions qui traînent
   connectTimeout: 10000,
 
-  // GROS PAYLOADS
-  maxHttpBufferSize: 1e7, // 10Mo
+  // Payload max réduit (10 Mo → 1 Mo par défaut, réglable via MAX_HTTP_BUFFER)
+  maxHttpBufferSize: MAX_BUFFER,
 
-  // Compression — seuil relevé pour éviter de compresser les petits messages
-  perMessageDeflate: {
-    threshold: 8192,
-  },
+  // Compression désactivée : ~300 Ko de mémoire zlib + CPU par socket.
+  // Les messages d'enchères sont petits, le gain est nul.
+  perMessageDeflate: false,
+  httpCompression: false,
 
-  // Compatibilité anciens clients
   allowEIO3: true,
 
-  // polling + websocket
+  // Le client décide : s'il force ["websocket"], le polling n'est jamais utilisé
   transports: ["polling", "websocket"],
 
-  // ───────────────────────────────────────────────────
-  // BLOCAGE SERVEUR DES ORIGINES NON AUTORISÉES
-  //
-  // Exécuté AVANT la création du socket, pour chaque requête de handshake
-  // (polling ET upgrade WebSocket). Une requête sans en-tête Origin est refusée.
-  // ───────────────────────────────────────────────────
   allowRequest: (req, callback) => {
     const origin = req.headers.origin;
 
@@ -185,7 +201,6 @@ const io = new Server(server, {
     return callback("Origin not allowed", false);
   },
 
-  // CORS (navigateurs) — même liste, sans exception pour les requêtes sans Origin
   cors: {
     origin: ALLOWED_ORIGINS,
     methods: ["GET", "POST"],
@@ -194,18 +209,13 @@ const io = new Server(server, {
 });
 
 // ─────────────────────────────────────────────────────────────
-// REDIS ADAPTER — propagation des events entre app1..app4
-//
-// Sans cet adapter, io.to(room).emit(...) et io.emit(...) ne touchent QUE
-// les clients connectés à l'instance courante. Avec l'adapter, chaque
-// instance publie/écoute sur un canal Redis pub/sub partagé : un event émis
-// sur app1 est bien reçu par les clients connectés sur app2, app3, app4.
-//
-// Ce mécanisme est indépendant de store.js (qui partage les métadonnées) —
-// les deux sont nécessaires pour un clustering correct.
+// REDIS ADAPTER — propagation des events entre app1..appN
 // ─────────────────────────────────────────────────────────────
 
-const pubClient = new Redis(process.env.REDIS_URL || "redis://redis:6379");
+const pubClient = new Redis(REDIS_URL, {
+  enableAutoPipelining: true, // regroupe les PUBLISH simultanés en un seul envoi
+  maxRetriesPerRequest: null,
+});
 const subClient = pubClient.duplicate();
 
 pubClient.on("error", (err) =>
@@ -217,21 +227,15 @@ subClient.on("error", (err) =>
 
 io.adapter(createAdapter(pubClient, subClient));
 
-log(
-    `[REDIS ADAPTER] Adapter Socket.IO branché sur ${process.env.REDIS_URL || "redis://redis:6379"}`,
-);
+log(`[REDIS ADAPTER] Adapter Socket.IO branché sur ${REDIS_URL}`);
 
 // ─────────────────────────────────────────────────────────────
-// MIDDLEWARE : rate limit + création de l'entrée store
-//
-// L'entrée store (pseudo/room/isAdmin) est créée ICI, avant l'event
-// 'connection', afin que les handlers puissent être enregistrés de façon
-// synchrone dans io.on('connection'). Avant, un `await store.set()` placé
-// avant l'enregistrement des handlers faisait perdre les events émis par le
-// client immédiatement après la connexion.
+// MIDDLEWARE : refus pendant l'arrêt + rate limit + entrée store
 // ─────────────────────────────────────────────────────────────
 
 io.use(async (socket, next) => {
+  if (shuttingDown) return next(new Error("Server shutting down"));
+
   const ip = getClientIp(socket.handshake.headers, socket.handshake.address);
 
   const count = connPerIP.get(ip) || 0;
@@ -243,7 +247,10 @@ io.use(async (socket, next) => {
 
   connPerIP.set(ip, count + 1);
 
+  let released = false;
   const release = () => {
+    if (released) return;
+    released = true;
     const n = (connPerIP.get(ip) || 1) - 1;
     n <= 0 ? connPerIP.delete(ip) : connPerIP.set(ip, n);
   };
@@ -262,8 +269,6 @@ io.use(async (socket, next) => {
 
   socket.on("disconnect", () => {
     release();
-    // Si le socket est parti avant d'atteindre 'connection', disconnectHandler
-    // n'existe pas pour lui → on nettoie l'entrée store ici.
     if (!socket.data.connected) {
       store.delete(socket.id).catch(() => {});
     }
@@ -273,40 +278,23 @@ io.use(async (socket, next) => {
 });
 
 // ─────────────────────────────────────────────────────────────
-// SOCKET CONNECTION
-// (synchrone : tous les handlers sont enregistrés immédiatement)
+// SOCKET CONNECTION (synchrone : handlers enregistrés immédiatement)
 // ─────────────────────────────────────────────────────────────
 
 io.on("connection", (socket) => {
   socket.data.connected = true;
 
-  log(`+ Connexion : ${socket.id}`);
+  dlog(`+ Connexion : ${socket.id} (${socket.conn.transport.name})`);
 
-  // ───────────────────────────────────────────────────
-  // DEBUG TRANSPORT
-  // ───────────────────────────────────────────────────
+  if (DEBUG_LOGS) {
+    socket.conn.on("upgrade", () => {
+      dlog(`[UPGRADE] ${socket.id} -> ${socket.conn.transport.name}`);
+    });
 
-  log(`Transport : ${socket.conn.transport.name}`);
-
-  socket.conn.on("upgrade", () => {
-    log(`[UPGRADE] ${socket.id} -> ${socket.conn.transport.name}`);
-  });
-
-  // ───────────────────────────────────────────────────
-  // DEBUG DISCONNECT
-  // ───────────────────────────────────────────────────
-
-  socket.on("disconnect", (reason) => {
-    log(`- Déconnexion: ${socket.id} (${reason})`);
-  });
-
-  socket.on("connect_error", (err) => {
-    log(`Connect error ${socket.id}: ${err.message}`);
-  });
-
-  // ───────────────────────────────────────────────────
-  // HANDLERS
-  // ───────────────────────────────────────────────────
+    socket.on("disconnect", (reason) => {
+      dlog(`- Déconnexion: ${socket.id} (${reason})`);
+    });
+  }
 
   registerAdminHandler(io, socket);
   registerBidderHandler(io, socket);
@@ -324,7 +312,7 @@ io.on("connection", (socket) => {
 server.listen(PORT, () => {
   log(`Socket.IO server démarré sur port ${PORT}`);
   log(
-      `Mode : PRODUCTION (clusterisé, instance=${process.env.INSTANCE_ID || "unknown"})`,
+      `Mode : PRODUCTION (clusterisé, instance=${process.env.INSTANCE_ID || "unknown"}, maxConnPerIP=${MAX_CONN}, debugLogs=${DEBUG_LOGS})`,
   );
   log(`Origines autorisées : ${ALLOWED_ORIGINS.join(", ")}`);
   if (!ADMIN_KEY) {
@@ -335,11 +323,24 @@ server.listen(PORT, () => {
 
 // ─────────────────────────────────────────────────────────────
 // GRACEFUL SHUTDOWN
+// io.close() déconnecte les clients (ils se reconnectent sur une autre
+// instance) puis ferme le serveur HTTP. server.close() seul attendrait
+// indéfiniment les WebSockets ouverts jusqu'au SIGKILL.
 // ─────────────────────────────────────────────────────────────
 
-async function shutdown(signal) {
+function shutdown(signal) {
+  if (shuttingDown) return;
+  shuttingDown = true;
   log(`${signal} reçu — arrêt propre`);
-  server.close(async () => {
+
+  // Filet de sécurité : stop_grace_period est de 30s
+  const force = setTimeout(() => {
+    log("[SHUTDOWN] Timeout — arrêt forcé");
+    process.exit(1);
+  }, 25_000);
+  force.unref();
+
+  io.close(async () => {
     try {
       await store.close();
       await pubClient.quit();
@@ -347,6 +348,7 @@ async function shutdown(signal) {
     } catch (err) {
       log(`[SHUTDOWN] Erreur fermeture Redis : ${err.message}`);
     }
+    clearTimeout(force);
     process.exit(0);
   });
 }
@@ -355,9 +357,10 @@ process.on("SIGTERM", () => shutdown("SIGTERM"));
 process.on("SIGINT", () => shutdown("SIGINT"));
 
 // ─────────────────────────────────────────────────────────────
-// PROTECTION GLOBALE CONTRE LES CRASHS
-// Ajout de process.exit(1) — laisse Docker (restart: unless-stopped)
-// redémarrer proprement plutôt que continuer dans un état corrompu
+// PROTECTION GLOBALE
+// uncaughtException : exit(1) (état potentiellement corrompu)
+// unhandledRejection : log seulement — un seul handler fautif ne doit pas
+// couper des milliers de clients connectés à l'instance.
 // ─────────────────────────────────────────────────────────────
 
 process.on("uncaughtException", (err) => {
@@ -367,6 +370,5 @@ process.on("uncaughtException", (err) => {
 });
 
 process.on("unhandledRejection", (reason) => {
-  log(`[FATAL] unhandledRejection: ${reason}`);
-  process.exit(1);
+  log(`[ERREUR] unhandledRejection: ${reason && reason.stack ? reason.stack : reason}`);
 });
