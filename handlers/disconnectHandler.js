@@ -1,20 +1,28 @@
 // ─── Disconnect Handler ───────────────────────────────────────────────────────
-const store = require("../store");
 const { log } = require("../utils/logger");
-const { broadcastUserList } = require("../services/roomService");
+const { releaseAdmin, broadcastUserList } = require("../services/roomService");
+const { onAdminGone } = require("../services/autopilot");
 
 function registerDisconnectHandler(io, socket) {
   socket.on("disconnect", async (reason) => {
-    const meta = await store.get(socket.id);
+    const meta = socket.data.meta;
 
     log(`- Déconnexion: ${socket.id} (${reason})`);
 
-    // Supprimer du store EN PREMIER pour que broadcastUserList
-    // ne retrouve plus cet admin dans getAdminOfRoom
-    await store.delete(socket.id);
+    if (!meta) return;
 
-    if (meta?.room) {
-      // Notifie la salle qu'un utilisateur est parti
+    try {
+      if (meta.isAdmin) {
+        // Libérer l'index admin EN PREMIER (broadcastUserList ne doit plus le voir)
+        await releaseAdmin(socket, meta.room);
+
+        // Vente en cours : l'autopilot prend le relais AVANT le broadcast,
+        // pour que les bidders reçoivent l'admin virtuel (formulaire conservé)
+        if (meta.room) await onAdminGone(io, meta.room);
+      }
+
+      if (!meta.room) return;
+
       io.to(meta.room).emit("sendMsg", {
         type: "exit",
         msg: { room: meta.room, email: meta.email || "" },
@@ -22,10 +30,9 @@ function registerDisconnectHandler(io, socket) {
         from: socket.id,
       });
 
-      // Si c'était l'admin → les bidders doivent cacher le formulaire d'enchère
-      if (meta.isAdmin) {
-        await broadcastUserList(io, meta.room);
-      }
+      if (meta.isAdmin) await broadcastUserList(io, meta.room);
+    } catch (err) {
+      log(`[disconnect] ERREUR socket=${socket.id} : ${err.message}`);
     }
   });
 }

@@ -45,6 +45,8 @@ x-app-env: &app-env
   REDIS_URL: redis://redis:6379
   ADMIN_KEY: ${ADMIN_KEY:?ADMIN_KEY manquant dans le fichier .env}
   DEBUG_KEY: ${DEBUG_KEY:-}
+  DEBUG_LOGS: ${DEBUG_LOGS:-}
+  MAX_CONN_PER_IP: ${MAX_CONN_PER_IP:-30}
   NODE_OPTIONS: "--max-old-space-size=2048"
   UV_THREADPOOL_SIZE: "2"
 
@@ -57,9 +59,9 @@ services:
     command:
       - redis-server
       - --appendonly
-      - "yes"
-      - --appendfsync
-      - everysec
+      - "no"
+      - --save
+      - ""
       - --maxclients
       - "50000"
       - --tcp-backlog
