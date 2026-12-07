@@ -3,7 +3,6 @@
 // Clé vérifiée en temps constant ; fail closed si ADMIN_KEY absente ;
 // déconnexion après MAX_ADMIN_FAILS échecs.
 // L'ancien admin de la room est expulsé (cross-instance) via claimAdmin.
-// Si l'autopilot tournait, claimAdmin l'arrête et envoie 'autopilotSync'.
 
 const { ADMIN_KEY } = require("../config");
 const safeEqual = require("../utils/safeEqual");
