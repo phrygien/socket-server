@@ -119,6 +119,38 @@ services:
     volumes:
       - ./data/historique-app4.json:/app/historique.json
 
+  app5:
+    <<: *app
+    container_name: auctav-app5
+    cpuset: "5"
+    environment: { <<: *app-env, INSTANCE_ID: app5 }
+    volumes:
+      - ./data/historique-app5.json:/app/historique.json
+
+  app6:
+    <<: *app
+    container_name: auctav-app6
+    cpuset: "6"
+    environment: { <<: *app-env, INSTANCE_ID: app6 }
+    volumes:
+      - ./data/historique-app6.json:/app/historique.json
+
+  app7:
+    <<: *app
+    container_name: auctav-app7
+    cpuset: "7"
+    environment: { <<: *app-env, INSTANCE_ID: app7 }
+    volumes:
+      - ./data/historique-app7.json:/app/historique.json
+
+  app8:
+    <<: *app
+    container_name: auctav-app8
+    cpuset: "8"
+    environment: { <<: *app-env, INSTANCE_ID: app8 }
+    volumes:
+      - ./data/historique-app8.json:/app/historique.json
+
 networks:
   auctav-internal:
     driver: bridge
