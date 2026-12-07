@@ -3,6 +3,9 @@
 // Rooms dont l'autopilot est actif (cache local, synchronisé via Redis)
 const activeRooms = new Set();
 
+// Rooms dont CETTE instance est le leader de l'autopilot (fait tourner les timers)
+const leaderRooms = new Set();
+
 // Id d'admin "virtuel" annoncé aux bidders pendant l'autopilot
 // (userList.admin) pour que le formulaire d'enchère reste affiché.
 const virtualAdminId = (room) => `autopilot:${room}`;
@@ -30,6 +33,7 @@ function isRefusalSuppressed(toid, lot) {
 
 module.exports = {
     activeRooms,
+    leaderRooms,
     virtualAdminId,
     suppressRefusal,
     isRefusalSuppressed,
